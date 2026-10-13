@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <utils/SystemClock.h>
 
 static const char *double_tap_pressed_path = "/sys/devices/platform/goodix_ts.0/double_tap_pressed";
@@ -104,8 +105,8 @@ static int double_tap_close(struct hw_device_t* dev) {
     double_tap_context_t* ctx = reinterpret_cast<double_tap_context_t*>(dev);
 
     if (ctx) {
-        close(ctx->fd);
-        close(ctx->fd_enable);
+        if (ctx->fd >= 0) close(ctx->fd);
+        if (ctx->fd_enable >= 0) close(ctx->fd_enable);
         delete ctx;
     }
 
@@ -118,6 +119,8 @@ static int double_tap_activate(struct sensors_poll_device_t* dev, int handle, in
     if (!ctx || handle) {
         return -EINVAL;
     }
+
+    if (ctx->fd < 0) return 0;
 
     write(ctx->fd_enable, enabled ? "1" : "0", 1);
 
@@ -145,6 +148,9 @@ static int double_tap_poll(struct sensors_poll_device_t* dev, sensors_event_t* d
     }
 
     int double_tap_state = 0;
+
+    // Kernel without the node: the sensor is not listed, never report
+    while (ctx->fd < 0) pause();
 
     do {
         int rc = double_tap_wait_event(ctx->fd, -1);
@@ -189,32 +195,27 @@ static int open_sensors(const struct hw_module_t* module, const char* /* name */
     ctx->device.batch = double_tap_batch;
     ctx->device.flush = double_tap_flush;
 
-    int retries = 0;
-
-    while (retries < 5) {
-        sleep(1);
-        retries++;
-        ctx->fd = open(double_tap_pressed_path, O_RDONLY);
-        if (ctx->fd >= 0) {
-            ALOGI("Success open double_tap_pressed state after %d retries", retries);
-            break;
+    /*
+     * Kernels without the goodix_ts.0 node (msm-5.4) get no sensor; the
+     * device still opens, as the multihal keeps the opened sub-HALs
+     * parallel to its module list.
+     */
+    ctx->fd = -1;
+    ctx->fd_enable = -1;
+    if (access(double_tap_pressed_path, F_OK) == 0) {
+        for (int retries = 0; retries < 5; retries++) {
+            ctx->fd = open(double_tap_pressed_path, O_RDONLY);
+            if (ctx->fd >= 0) break;
+            sleep(1);
         }
-    }
-
-    if (ctx->fd < 0) {
-        ALOGE("Failed to open double_tap_pressed state after %d retries: %d", retries, -errno);
-        delete ctx;
-
-        return -ENODEV;
-    }
-
-    ctx->fd_enable = open(double_tap_enabled_path, O_WRONLY);
-    if (ctx->fd_enable < 0) {
-        ALOGE("Failed to open double_tap_enable: %d", -errno);
-        delete ctx;
-        return -ENODEV;
+        if (ctx->fd >= 0) ctx->fd_enable = open(double_tap_enabled_path, O_WRONLY);
+        if (ctx->fd < 0 || ctx->fd_enable < 0) {
+            ALOGE("Failed to open double_tap nodes: %d", -errno);
+            if (ctx->fd >= 0) close(ctx->fd);
+            ctx->fd = -1;
+        }
     } else {
-        ALOGI("Success open double_tap_enable");
+        ALOGI("No double_tap node, not providing the sensor");
     }
 
     *device = &ctx->device.common;
@@ -229,7 +230,7 @@ static struct hw_module_methods_t double_tap_module_methods = {
 static int double_tap_get_sensors_list(struct sensors_module_t*, struct sensor_t const** list) {
     *list = &double_tap_sensor;
 
-    return 1;
+    return access(double_tap_pressed_path, F_OK) == 0 ? 1 : 0;
 }
 
 static int double_tap_set_operation_mode(unsigned int mode) {
