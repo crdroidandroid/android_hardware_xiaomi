@@ -122,7 +122,15 @@ static int double_tap_activate(struct sensors_poll_device_t* dev, int handle, in
 
     if (ctx->fd < 0) return 0;
 
-    write(ctx->fd_enable, enabled ? "1" : "0", 1);
+    /*
+     * Open the enable node here rather than in open_sensors(): the HAL can
+     * start before init hands the node to system in "on boot".
+     */
+    if (ctx->fd_enable < 0) ctx->fd_enable = open(double_tap_enabled_path, O_WRONLY);
+    if (ctx->fd_enable < 0)
+        ALOGE("Failed to open double_tap_enabled: %d", -errno);
+    else
+        write(ctx->fd_enable, enabled ? "1" : "0", 1);
 
     // Flush any pending events
     if (enabled) double_tap_flush_events(ctx->fd);
@@ -208,12 +216,8 @@ static int open_sensors(const struct hw_module_t* module, const char* /* name */
             if (ctx->fd >= 0) break;
             sleep(1);
         }
-        if (ctx->fd >= 0) ctx->fd_enable = open(double_tap_enabled_path, O_WRONLY);
-        if (ctx->fd < 0 || ctx->fd_enable < 0) {
-            ALOGE("Failed to open double_tap nodes: %d", -errno);
-            if (ctx->fd >= 0) close(ctx->fd);
-            ctx->fd = -1;
-        }
+        if (ctx->fd < 0)
+            ALOGE("Failed to open double_tap_pressed: %d", -errno);
     } else {
         ALOGI("No double_tap node, not providing the sensor");
     }

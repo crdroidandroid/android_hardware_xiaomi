@@ -140,7 +140,16 @@ static int udfps_activate(struct sensors_poll_device_t* dev, int handle, int ena
         return -EINVAL;
     }
 
-    if (ctx->fd_enable >= 0) write(ctx->fd_enable, enabled ? "1" : "0", 1);
+    /*
+     * Open the enable node here rather than in open_sensors(): the HAL can
+     * start before init hands the node to system in "on boot".
+     */
+    if (!ctx->fp_state && ctx->fd_enable < 0)
+        ctx->fd_enable = open(udfps_enabled_path, O_WRONLY);
+    if (!ctx->fp_state && ctx->fd_enable < 0)
+        ALOGE("Failed to open udfps_enabled: %d", -errno);
+    else if (ctx->fd_enable >= 0)
+        write(ctx->fd_enable, enabled ? "1" : "0", 1);
 
     // Flush any pending events
     if (enabled) udfps_flush_events(ctx->fd);
@@ -217,13 +226,7 @@ static int open_sensors(const struct hw_module_t* module, const char* /* name */
         if (retries) sleep(1);
 
         ctx->fd = open(udfps_pressed_path, O_RDONLY);
-        if (ctx->fd >= 0) {
-            ctx->fd_enable = open(udfps_enabled_path, O_WRONLY);
-            if (ctx->fd_enable >= 0) break;
-            ALOGE("Failed to open udfps_enabled: %d", -errno);
-            close(ctx->fd);
-            ctx->fd = -1;
-        }
+        if (ctx->fd >= 0) break;
 
         for (int i = 0; udfps_state_paths[i]; i++) {
             ctx->fd = open(udfps_state_paths[i], O_RDONLY);
