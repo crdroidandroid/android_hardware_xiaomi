@@ -14,10 +14,21 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <utils/SystemClock.h>
 
 static const char *udfps_pressed_path = "/sys/devices/platform/goodix_ts.0/udfps_pressed";
 static const char *udfps_enabled_path = "/sys/devices/platform/goodix_ts.0/udfps_enabled";
+
+/*
+ * Kernels without udfps_pressed (msm-5.4) publish FOD presses as
+ * "x,y,pressed" in fp_state, with the FOD gesture mode always armed.
+ */
+static const char* udfps_state_paths[] = {
+        "/sys/devices/virtual/touch/tp_dev/fp_state",
+        "/sys/touchpanel/fp_state",
+        NULL,
+};
 
 static struct sensor_t udfps_sensor = {
         .name = "UDFPS Sensor",
@@ -41,6 +52,7 @@ static struct sensor_t udfps_sensor = {
 struct udfps_context_t {
     sensors_poll_device_1_t device;
     int fd, fd_enable;
+    bool fp_state;
 };
 
 static int udfps_read_line(int fd, char* buf, size_t len) {
@@ -61,16 +73,25 @@ static int udfps_read_line(int fd, char* buf, size_t len) {
     return rc;
 }
 
-static int udfps_read_state(int fd) {
-    int rc, state = 0;
+static int udfps_read_state(udfps_context_t* ctx) {
+    int rc, x, y, state = 0;
     char buf[64];
 
-    rc = udfps_read_line(fd, buf, sizeof(buf));
+    rc = udfps_read_line(ctx->fd, buf, sizeof(buf) - 1);
     if (rc > 0) {
-        rc = sscanf(buf, "%d", &state);
-        if (rc != 1) {
-            ALOGE("Failed to parse udfps_pressed: %d", rc);
-            state = 0;
+        buf[rc] = '\0';
+        if (ctx->fp_state) {
+            rc = sscanf(buf, "%d,%d,%d", &x, &y, &state);
+            if (rc != 3) {
+                ALOGE("Failed to parse fp_state: %d", rc);
+                state = 0;
+            }
+        } else {
+            rc = sscanf(buf, "%d", &state);
+            if (rc != 1) {
+                ALOGE("Failed to parse udfps_pressed: %d", rc);
+                state = 0;
+            }
         }
     }
 
@@ -105,7 +126,7 @@ static int udfps_close(struct hw_device_t* dev) {
 
     if (ctx) {
         close(ctx->fd);
-        close(ctx->fd_enable);
+        if (ctx->fd_enable >= 0) close(ctx->fd_enable);
         delete ctx;
     }
 
@@ -119,7 +140,7 @@ static int udfps_activate(struct sensors_poll_device_t* dev, int handle, int ena
         return -EINVAL;
     }
 
-    write(ctx->fd_enable, enabled ? "1" : "0", 1);
+    if (ctx->fd_enable >= 0) write(ctx->fd_enable, enabled ? "1" : "0", 1);
 
     // Flush any pending events
     if (enabled) udfps_flush_events(ctx->fd);
@@ -152,7 +173,7 @@ static int udfps_poll(struct sensors_poll_device_t* dev, sensors_event_t* data, 
             ALOGE("Failed to poll udfps_pressed: %d", -errno);
             return -errno;
         } else if (rc > 0) {
-            fod_state = udfps_read_state(ctx->fd);
+            fod_state = udfps_read_state(ctx);
         }
     } while (!fod_state);
 
@@ -189,33 +210,38 @@ static int open_sensors(const struct hw_module_t* module, const char* /* name */
     ctx->device.batch = udfps_batch;
     ctx->device.flush = udfps_flush;
 
-    int retries = 0;
+    ctx->fd = -1;
+    ctx->fd_enable = -1;
 
-    while (retries < 5) {
-        sleep(1);
-        retries++;
+    for (int retries = 0; retries < 5 && ctx->fd < 0; retries++) {
+        if (retries) sleep(1);
+
         ctx->fd = open(udfps_pressed_path, O_RDONLY);
         if (ctx->fd >= 0) {
-            ALOGI("Success open udfps_pressed state after %d retries", retries);
-            break;
+            ctx->fd_enable = open(udfps_enabled_path, O_WRONLY);
+            if (ctx->fd_enable >= 0) break;
+            ALOGE("Failed to open udfps_enabled: %d", -errno);
+            close(ctx->fd);
+            ctx->fd = -1;
+        }
+
+        for (int i = 0; udfps_state_paths[i]; i++) {
+            ctx->fd = open(udfps_state_paths[i], O_RDONLY);
+            if (ctx->fd >= 0) {
+                ctx->fp_state = true;
+                break;
+            }
         }
     }
 
     if (ctx->fd < 0) {
-        ALOGE("Failed to open udfps_pressed state after %d retries: %d", retries, -errno);
+        ALOGE("Failed to open udfps_pressed or fp_state: %d", -errno);
         delete ctx;
 
         return -ENODEV;
     }
 
-    ctx->fd_enable = open(udfps_enabled_path, O_WRONLY);
-    if (ctx->fd_enable < 0) {
-        ALOGE("Failed to open udfps_enable: %d", -errno);
-        delete ctx;
-        return -ENODEV;
-    } else {
-        ALOGI("Success open udfps_enable");
-    }
+    ALOGI("Using %s", ctx->fp_state ? "fp_state" : "udfps_pressed");
 
     *device = &ctx->device.common;
 
